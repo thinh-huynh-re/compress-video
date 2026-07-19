@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Video trimming and compression script using FFmpeg (no audio, reduced resolution).
+Video trimming and compression script using FFmpeg (optional audio, reduced resolution).
 Usage: python trim_compress_video.py <input> <start_time> <end_time> <output> [--ext mp4 mkv ...]
 
 Supports both single file and folder (batch) mode.
@@ -44,6 +44,25 @@ def get_video_dimensions(input_path):
     return w, h
 
 
+def get_video_fps(input_path):
+    """Return the frame rate (frames per second) of the video using ffprobe."""
+    from fractions import Fraction
+    result = subprocess.run(
+        [
+            'ffprobe', '-v', 'error',
+            '-select_streams', 'v:0',
+            '-show_entries', 'stream=r_frame_rate',
+            '-of', 'csv=p=0',
+            input_path,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    fps_str = result.stdout.strip().split(',')[0]
+    return float(Fraction(fps_str))
+
+
 def get_video_duration(input_path):
     """Return duration in seconds of the video using ffprobe."""
     result = subprocess.run(
@@ -60,9 +79,9 @@ def get_video_duration(input_path):
     return float(result.stdout.strip())
 
 
-def trim_and_compress_video(input_path, start_time, end_time, output_path):
+def trim_and_compress_video(input_path, start_time, end_time, output_path, disable_audio=False, preserve_resolution=False):
     """
-    Trim and compress a single video using FFmpeg without audio and with reduced resolution.
+    Trim and compress a single video using FFmpeg with reduced resolution and optional audio.
     """
     if not os.path.exists(input_path):
         raise FileNotFoundError(f"Input file not found: {input_path}")
@@ -80,22 +99,34 @@ def trim_and_compress_video(input_path, start_time, end_time, output_path):
     if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir, exist_ok=True)
 
-    width, height = get_video_dimensions(input_path)
-    scale = 'scale=720:1280' if height > width else 'scale=1280:720'
-
     command = [
         'ffmpeg',
         '-ss', str(start_time),
         '-i', input_path,
         '-t', str(duration),
-        '-vf', scale,
+    ]
+
+    if not preserve_resolution:
+        width, height = get_video_dimensions(input_path)
+        scale = 'scale=720:1280' if height > width else 'scale=1280:720'
+        command.extend(['-vf', scale])
+
+    fps = get_video_fps(input_path)
+    if fps > 60:
+        command.extend(['-r', '60'])
+
+    command.extend([
         '-c:v', 'libx264',
         '-crf', '23',
-        '-preset', 'medium',
-        '-an',
-        '-y',
-        output_path
-    ]
+        '-preset', 'medium'
+    ])
+
+    if disable_audio:
+        command.append('-an')
+    else:
+        command.extend(['-c:a', 'aac'])
+
+    command.extend(['-y', output_path])
 
     print(f"\n  Input : {input_path}")
     print(f"  Range : {start_time}s → {end_time}s ({duration}s)")
@@ -130,7 +161,7 @@ def collect_videos(folder, extensions):
     return sorted(p for p in Path(folder).rglob('*') if p.suffix.lower() in exts)
 
 
-def process_folder(input_folder, start_time, end_time, output_folder, extensions):
+def process_folder(input_folder, start_time, end_time, output_folder, extensions, disable_audio=False, preserve_resolution=False):
     videos = collect_videos(input_folder, extensions)
 
     if not videos:
@@ -145,9 +176,9 @@ def process_folder(input_folder, start_time, end_time, output_folder, extensions
     for video in videos:
         # Preserve relative folder structure under output_folder
         rel = video.relative_to(input_folder)
-        out_path = Path(output_folder) / rel.with_suffix('.mp4')
+        out_path = Path(output_folder) / rel.with_name('compressed_' + rel.stem + '.mp4')
 
-        ok = trim_and_compress_video(str(video), start_time, end_time, str(out_path))
+        ok = trim_and_compress_video(str(video), start_time, end_time, str(out_path), disable_audio, preserve_resolution)
         if ok:
             success += 1
         else:
@@ -181,6 +212,8 @@ def main():
     parser.add_argument('output', help="Output video file or folder path")
     parser.add_argument('--start', type=float, default=None, metavar='S', help="Start time in seconds (default: 0)")
     parser.add_argument('--end',   type=float, default=None, metavar='S', help="End time in seconds (default: end of video)")
+    parser.add_argument('--disable-audio', action='store_true', help="Disable audio stream (default: enabled)")
+    parser.add_argument('--preserve-resolution', action='store_true', help="Preserve the current resolution (without scaling up or down)")
     parser.add_argument(
         '--ext', nargs='+', metavar='EXT',
         help=(
@@ -201,10 +234,12 @@ def main():
                 args.start,
                 args.end,
                 args.output,
-                extensions
+                extensions,
+                args.disable_audio,
+                args.preserve_resolution
             )
         elif input_path.is_file():
-            trim_and_compress_video(str(input_path), args.start, args.end, args.output)
+            trim_and_compress_video(str(input_path), args.start, args.end, args.output, args.disable_audio, args.preserve_resolution)
         else:
             print(f"Error: '{args.input}' is not a valid file or folder.")
             sys.exit(1)
